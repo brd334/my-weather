@@ -143,6 +143,7 @@ footer a { color: var(--soft); }
   <nav id="tabs" role="tablist" aria-label="Places"></nav>
   <div id="view"><p class="msg">Loading the weather…</p></div>
   <footer>
+    Temperatures are the middle value of four global forecast models (ECMWF, DWD ICON, NOAA GFS, UK Met Office).<br>
     Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0).<br>
     Air quality comes from a global model, not EPA monitoring stations, so local readings may differ.
   </footer>
@@ -172,6 +173,10 @@ const HV = 'temperature_2m,apparent_temperature,dew_point_2m,relative_humidity_2
 const CV = 'temperature_2m,apparent_temperature,dew_point_2m,relative_humidity_2m,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day';
 const DV = 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max,sunrise,sunset,wind_speed_10m_max,wind_gusts_10m_max';
 const fcUrl = p => `https://api.open-meteo.com/v1/forecast?latitude=${p.lat}&longitude=${p.lon}&current=${CV}&hourly=${HV}&daily=${DV}&timezone=auto&forecast_days=7&wind_speed_unit=kmh`;
+// Temperatures come from a consensus of four global models (middle value), so one model's
+// coarse grid square (for example one that is mostly bay water) can't skew the forecast.
+const MODELS = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless'];
+const ensUrl = p => `https://api.open-meteo.com/v1/forecast?latitude=${p.lat}&longitude=${p.lon}&hourly=temperature_2m,apparent_temperature,dew_point_2m&daily=temperature_2m_max,temperature_2m_min&models=${MODELS.join(',')}&timezone=auto&forecast_days=7`;
 const aqUrl = p => `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${p.lat}&longitude=${p.lon}&current=pm2_5&hourly=pm2_5&timezone=auto&forecast_days=7`;
 
 // ---------- thresholds (your bands) ----------
@@ -281,9 +286,11 @@ async function loadAll() {
   loading = true;
   $('refresh').classList.add('spin');
   const results = await Promise.all(PLACES.map(async p => {
-    const [fc, aq] = await Promise.allSettled([getJSON(fcUrl(p)), getJSON(aqUrl(p))]);
+    const [fc, aq, ens] = await Promise.allSettled([getJSON(fcUrl(p)), getJSON(aqUrl(p)), getJSON(ensUrl(p))]);
     if (fc.status === 'fulfilled') {
-      cache[p.id] = { fc: fc.value, aq: aq.status === 'fulfilled' ? aq.value : null };
+      const f = fc.value;
+      if (ens.status === 'fulfilled') applyConsensus(f, ens.value);
+      cache[p.id] = { fc: f, aq: aq.status === 'fulfilled' ? aq.value : null };
       return true;
     }
     return false;
@@ -293,6 +300,48 @@ async function loadAll() {
   loading = false;
   $('refresh').classList.remove('spin');
   render();
+}
+
+// ---------- model consensus ----------
+function median(vals) {
+  const v = vals.filter(x => x != null && isFinite(x)).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const m = v.length >> 1;
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+}
+// relative humidity from temperature and dew point (Magnus formula)
+const rh = (t, td) => Math.max(1, Math.min(100, 100 * Math.exp(17.625 * td / (243.04 + td)) / Math.exp(17.625 * t / (243.04 + t))));
+function applyConsensus(fc, ens) {
+  const H = fc.hourly, D = fc.daily, EH = ens.hourly || {}, ED = ens.daily || {};
+  const mid = (src, base, i) => median(MODELS.map(m => (src[`${base}_${m}`] || [])[i]));
+  const hIdx = {}; (EH.time || []).forEach((t, i) => { hIdx[t] = i; });
+  H.time.forEach((t, i) => {
+    const j = hIdx[t];
+    if (j == null) return;
+    const tt = mid(EH, 'temperature_2m', j), ft = mid(EH, 'apparent_temperature', j), dw = mid(EH, 'dew_point_2m', j);
+    if (tt != null) H.temperature_2m[i] = tt;
+    if (ft != null) H.apparent_temperature[i] = ft;
+    if (dw != null) H.dew_point_2m[i] = Math.min(dw, H.temperature_2m[i]);
+    H.relative_humidity_2m[i] = rh(H.temperature_2m[i], H.dew_point_2m[i]);
+  });
+  const dIdx = {}; (ED.time || []).forEach((d, i) => { dIdx[d] = i; });
+  D.time.forEach((d, k) => {
+    const j = dIdx[d];
+    if (j == null) return;
+    const hi = mid(ED, 'temperature_2m_max', j), lo = mid(ED, 'temperature_2m_min', j);
+    if (hi != null) D.temperature_2m_max[k] = hi;
+    if (lo != null) D.temperature_2m_min[k] = lo;
+  });
+  // current conditions: consensus value for this time, between the two nearest hours
+  const C = fc.current, base = C.time.slice(0, 13) + ':00', i = H.time.indexOf(base);
+  if (i >= 0) {
+    const f = +C.time.slice(14, 16) / 60, n = Math.min(i + 1, H.time.length - 1);
+    const lerp = arr => arr[i] + (arr[n] - arr[i]) * f;
+    C.temperature_2m = lerp(H.temperature_2m);
+    C.apparent_temperature = lerp(H.apparent_temperature);
+    C.dew_point_2m = lerp(H.dew_point_2m);
+    C.relative_humidity_2m = rh(C.temperature_2m, C.dew_point_2m);
+  }
 }
 
 // ---------- derived data ----------
